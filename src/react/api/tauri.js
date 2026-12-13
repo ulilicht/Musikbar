@@ -92,6 +92,12 @@ export const api = {
         return unlisten; 
     },
 
+    onPopoverOpened: async (callback) => {
+        const { listen } = await import('@tauri-apps/api/event');
+        const unlisten = await listen('popover-opened', callback);
+        return unlisten;
+    },
+
     getAppVersion: async () => {
         return await getVersion();
     }
