@@ -46,6 +46,99 @@ fn apply_window_effects(window: &WebviewWindow) {
     }
 }
 
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "de.ulilicht.musikbar";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "musicAssistantToken";
+#[cfg(target_os = "macos")]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+#[tauri::command]
+async fn get_token() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            match security_framework::passwords::get_generic_password(
+                KEYCHAIN_SERVICE,
+                KEYCHAIN_ACCOUNT,
+            ) {
+                Ok(bytes) => {
+                    let token = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+                    if token.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(token))
+                    }
+                }
+                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn set_token(token: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            if token.is_empty() {
+                match security_framework::passwords::delete_generic_password(
+                    KEYCHAIN_SERVICE,
+                    KEYCHAIN_ACCOUNT,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                security_framework::passwords::set_generic_password(
+                    KEYCHAIN_SERVICE,
+                    KEYCHAIN_ACCOUNT,
+                    token.as_bytes(),
+                )
+                .map_err(|e| e.to_string())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = token;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn delete_token() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            match security_framework::passwords::delete_generic_password(
+                KEYCHAIN_SERVICE,
+                KEYCHAIN_ACCOUNT,
+            ) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
 #[tauri::command]
 async fn open_settings(app: tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("settings") {
@@ -168,10 +261,8 @@ fn load_icon(app: &tauri::App) -> Image<'static> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![])))
-        .plugin(tauri_plugin_positioner::init())
         .setup(|app| {
             let win = app.get_webview_window("main").unwrap();
             
@@ -276,7 +367,14 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![open_settings, open_spotify, open_apple_music])
+        .invoke_handler(tauri::generate_handler![
+            open_settings,
+            open_spotify,
+            open_apple_music,
+            get_token,
+            set_token,
+            delete_token
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

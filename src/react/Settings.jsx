@@ -31,15 +31,24 @@ const Settings = () => {
     const [testState, setTestState] = useState({ testing: false, result: null });
     
     const initialLoadedRef = useRef(false);
+    const savedUrlRef = useRef('');
+    const savedTokenRef = useRef('');
 
     useEffect(() => {
         // Load initial settings
         api.getSettings().then(settings => {
-            if (settings.musicAssistantUrl) setServerUrl(settings.musicAssistantUrl);
-            if (settings.musicAssistantToken) setToken(settings.musicAssistantToken);
+            const loadedUrl = settings.musicAssistantUrl || '';
+            const loadedToken = settings.musicAssistantToken || '';
+            if (loadedUrl) setServerUrl(loadedUrl);
+            if (loadedToken) setToken(loadedToken);
+            savedUrlRef.current = loadedUrl.trim();
+            savedTokenRef.current = loadedToken.trim();
             if (settings.favouritesSource) setFavouritesSource(settings.favouritesSource);
             if (typeof settings.autostart !== 'undefined') setAutostart(settings.autostart);
             if (settings.shownShortcuts) setShownShortcuts(settings.shownShortcuts);
+            initialLoadedRef.current = true;
+        }).catch(err => {
+            console.error('Failed to load settings:', err);
             initialLoadedRef.current = true;
         });
 
@@ -56,19 +65,31 @@ const Settings = () => {
         try {
             await api.saveSettings(fieldsToUpdate);
             showSavedIndicator();
+            return true;
         } catch (err) {
             console.error('Failed to save settings:', err);
             setStatus(`Save error: ${err?.message || err}`);
             setTimeout(() => setStatus(''), 5000);
+            return false;
         }
     };
 
-    const handleUrlBlur = () => {
-        saveField({ musicAssistantUrl: serverUrl.trim() });
+    const handleUrlBlur = async () => {
+        if (!initialLoadedRef.current) return;
+        const trimmedUrl = serverUrl.trim();
+        if (trimmedUrl === savedUrlRef.current) return;
+        if (await saveField({ musicAssistantUrl: trimmedUrl })) {
+            savedUrlRef.current = trimmedUrl;
+        }
     };
 
-    const handleTokenBlur = () => {
-        saveField({ musicAssistantToken: token.trim() });
+    const handleTokenBlur = async () => {
+        if (!initialLoadedRef.current) return;
+        const trimmedToken = token.trim();
+        if (trimmedToken === savedTokenRef.current) return;
+        if (await saveField({ musicAssistantToken: trimmedToken })) {
+            savedTokenRef.current = trimmedToken;
+        }
     };
 
     const handleKeyDown = (e) => {
@@ -357,7 +378,7 @@ const Settings = () => {
                     <div className="settings-group">
                         <div className="settings-row">
                             <span className="settings-label">Musikbar</span>
-                            <span className="settings-version-badge">v{appVersion || '2.2.2'}</span>
+                            <span className="settings-version-badge">{appVersion ? `v${appVersion}` : ''}</span>
                         </div>
                         <div className="settings-row clickable" onClick={() => api.openExternal('https://github.com/ulilicht/Musikbar/issues/new')}>
                             <span className="settings-label">Report an Issue</span>
