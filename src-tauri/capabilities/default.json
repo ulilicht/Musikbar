@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Default capability for the app",
   "windows": [
-    "*"
+    "main",
+    "settings"
   ],
   "permissions": [
     "core:default",
@@ -12,7 +13,6 @@
     "autostart:allow-enable",
     "autostart:allow-disable",
     "autostart:allow-is-enabled",
-    "positioner:default",
     "core:window:default",
     "core:window:allow-start-dragging"
   ]

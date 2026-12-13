@@ -28,7 +28,6 @@ yarn-error.log*
 /node_modules/
 /.eslintcache
 /out/
-/codesign.config.js
 
 # Music Assistant generated docs (regenerate via npm run docs:update)
 /context/ma-api-docs/*

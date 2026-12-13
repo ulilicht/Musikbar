@@ -10,7 +10,7 @@
     "beforeBuildCommand": "npm run build"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "macOSPrivateApi": true,
     "windows": [
       {
@@ -32,10 +32,21 @@
     "security": {
       "csp": {
         "default-src": "'self'",
-        "script-src": "'self' 'unsafe-eval' 'unsafe-inline'",
+        "script-src": "'self'",
         "style-src": "'self' 'unsafe-inline'",
-        "img-src": "'self' asset: http: https: data: blob:",
-        "connect-src": "'self' ipc: tauri: ws: wss: http: https:",
+        "img-src": "'self' asset: http://asset.localhost http: https: data: blob:",
+        "connect-src": "'self' ipc: http://ipc.localhost tauri: ws: wss:",
+        "font-src": "'self' data:",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "frame-ancestors": "'none'"
+      },
+      "devCsp": {
+        "default-src": "'self'",
+        "script-src": "'self' 'unsafe-inline' 'unsafe-eval'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' asset: http://asset.localhost http: https: data: blob:",
+        "connect-src": "'self' ipc: http://ipc.localhost tauri: ws: wss: http://localhost:5174",
         "font-src": "'self' data:"
       }
     }
