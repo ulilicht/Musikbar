@@ -5,13 +5,15 @@ import ErrorBoundary from "./ErrorBoundary/ErrorBoundary";
 import Settings from './Settings';
 import MusicAssistantClient from './MusicAssistantClient';
 import { api } from './api/tauri';
+import { resolveAutoSelectedZone } from './utils/zoneSelection.mjs';
 import { Settings as SettingsIcon, RotateCw } from 'react-feather';
 
 class App extends React.Component {
     constructor(props) {
         super(props);
         this.musicAssistant = null; // Will init after config load
-        this.didAutoSelectZoneOnFirstLaunch = false;
+        this.shouldAutoSelectOnNextState = true;
+        this.pendingAutoSelectPreviousZone = null;
         this.unlistenSettings = null;
         this.unlistenPopoverOpened = null;
         this.isUnmounted = false;
@@ -78,12 +80,32 @@ class App extends React.Component {
          }
     }
 
+    getPreviousZonePreference() {
+        return {
+            udn: this.currentSelectedZoneUdn || this.state.selectedZoneUdn || localStorage.selectedZoneUdn || '',
+            name: localStorage.selectedZoneName || ''
+        };
+    }
+
     async handlePopoverOpened() {
         if (this.state.view === 'settings' || this.state.view === 'setup_required') {
             return;
         }
         if (!this.musicAssistant || this.musicAssistant.authFailed) {
             return;
+        }
+
+        const previousZone = this.getPreviousZonePreference();
+        this.pendingAutoSelectPreviousZone = previousZone;
+        this.shouldAutoSelectOnNextState = true;
+
+        // Immediately apply optimistic auto-selection on cached zones to avoid UI flash
+        if (this.state.isReady && this.state.availableZones.length > 0) {
+            const optimisticZone = resolveAutoSelectedZone(this.state.availableZones, previousZone);
+            const currentUdn = this.currentSelectedZoneUdn || this.state.selectedZoneUdn;
+            if (optimisticZone && optimisticZone.udn !== currentUdn) {
+                this.setZone(optimisticZone, { isAutoSelect: true });
+            }
         }
 
         const wasInError = this.state.view === 'error';
@@ -93,7 +115,9 @@ class App extends React.Component {
 
         const result = await this.musicAssistant.verifyConnectionAndRefresh();
         if (!this.isUnmounted && wasInError && result?.ok) {
-            this.setState({ view: 'main', isReady: true, error: null });
+            this.setState({ view: 'main', isReady: true, error: null }, () => {
+                this.musicAssistant?.emitState('refresh');
+            });
         }
     }
 
@@ -174,6 +198,9 @@ class App extends React.Component {
              }
         }
         
+        this.shouldAutoSelectOnNextState = true;
+        this.pendingAutoSelectPreviousZone = null;
+
         this.musicAssistant = new MusicAssistantClient(url, token);
         window.musicAssistant = this.musicAssistant; // For debugging
 
@@ -205,35 +232,34 @@ class App extends React.Component {
     handleStateChanged(stateData) {
         if (!this.state.isReady) return;
 
-        const { players, queues } = stateData;
+        const { players, queues, isRefresh = false } = stateData;
         const availableZones = this.mapPlayersToZones(players, queues || []);
 
         this.setState({ availableZones });
 
-        // Auto-select logic
-        let selectedZoneObj = this.getSelectedZone(availableZones);
-        if (!this.didAutoSelectZoneOnFirstLaunch || !selectedZoneObj) {
-            this.didAutoSelectZoneOnFirstLaunch = true;
-            let autoSelectZone = null;
-            if (localStorage.selectedZoneName) {
-                autoSelectZone = availableZones.find(zone => zone.name === localStorage.selectedZoneName);
+        // Auto-select logic on initial launch, popover open (fresh refresh), or when selected zone disappears
+        const selectedZoneObj = this.getSelectedZone(availableZones);
+        const shouldAutoSelect = (this.shouldAutoSelectOnNextState && isRefresh) || !selectedZoneObj;
+
+        if (shouldAutoSelect && availableZones.length > 0) {
+            const previousZone = this.pendingAutoSelectPreviousZone || this.getPreviousZonePreference();
+            const autoSelectZone = resolveAutoSelectedZone(availableZones, previousZone);
+
+            if (isRefresh) {
+                this.shouldAutoSelectOnNextState = false;
+                this.pendingAutoSelectPreviousZone = null;
             }
-            if (!autoSelectZone && availableZones.length > 0) {
-                autoSelectZone = availableZones[0];
-            }
-            
+
             if (autoSelectZone) {
-                this.setZone(autoSelectZone);
-                selectedZoneObj = autoSelectZone; // Update local ref
+                const currentUdn = this.currentSelectedZoneUdn || this.state.selectedZoneUdn;
+                if (autoSelectZone.udn !== currentUdn) {
+                    this.setZone(autoSelectZone, { isAutoSelect: true });
+                } else {
+                    this.loadNowPlaying(autoSelectZone);
+                }
             }
-        } else {
-             // If we already have a selection, update its nowPlaying status from the new data
-             // We need to re-find the updated player object in the new list
-             const selectedUdn = this.currentSelectedZoneUdn || this.state.selectedZoneUdn;
-             const updatedSelectedZone = availableZones.find(z => z.udn === selectedUdn);
-             if (updatedSelectedZone) {
-                 this.loadNowPlaying(updatedSelectedZone);
-             }
+        } else if (selectedZoneObj) {
+            this.loadNowPlaying(selectedZoneObj);
         }
     }
     
@@ -332,7 +358,7 @@ class App extends React.Component {
                 udn: p.player_id,
                 isZone: p.type === 'group' || p.type === 'stereo_pair',
                 isGroup: (p.type === 'group' || p.type === 'stereo_pair') || (groupMemberNames.length > 0),
-                isPlaying: p.state === 'playing',
+                isPlaying: p.state === 'playing' || p.playback_state === 'playing',
                 _raw: p, // Keep raw player
                 _queue: queue // Keep raw queue
             };
@@ -599,16 +625,25 @@ class App extends React.Component {
         });
     }
 
-    setZone(zone) {
+    setZone(zone, options = {}) {
         if (!zone) return;
+        if (!options.isAutoSelect) {
+            this.shouldAutoSelectOnNextState = false;
+            this.pendingAutoSelectPreviousZone = null;
+        }
         const targetUdn = typeof zone === 'string' ? zone : zone.udn;
         this.currentSelectedZoneUdn = targetUdn;
         this.setState({ selectedZoneUdn: targetUdn });
-        const freshestZone = this.state.availableZones.find(z => z.udn === targetUdn) || zone;
-        if (freshestZone && freshestZone.name) {
-            localStorage.selectedZoneName = freshestZone.name;
-        }
+        const freshestZone = (typeof zone === 'object' && zone._raw)
+            ? zone
+            : (this.state.availableZones.find(z => z.udn === targetUdn) || zone);
         if (freshestZone) {
+            if (freshestZone.udn) {
+                localStorage.selectedZoneUdn = freshestZone.udn;
+            }
+            if (freshestZone.name) {
+                localStorage.selectedZoneName = freshestZone.name;
+            }
             this.loadNowPlaying(freshestZone);
         }
     }
@@ -780,6 +815,8 @@ class App extends React.Component {
         const targetName = targetZone.name || (this.state.availableZones.find(z => z.udn === targetUdn)?.name);
 
         // Optimistically select the target device and indicate loading
+        this.shouldAutoSelectOnNextState = false;
+        this.pendingAutoSelectPreviousZone = null;
         this.currentSelectedZoneUdn = targetUdn;
         this.setState({
             selectedZoneUdn: targetUdn,
@@ -788,6 +825,7 @@ class App extends React.Component {
                 isLoading: true
             }
         });
+        localStorage.selectedZoneUdn = targetUdn;
         if (targetName) {
             localStorage.selectedZoneName = targetName;
         }

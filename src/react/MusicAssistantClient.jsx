@@ -338,7 +338,7 @@ class MusicAssistantClient extends SimpleEventEmitter {
       this.queues = nextQueues;
     }
 
-    this.emitState();
+    this.emitState("refresh");
     return { players, queues };
   }
 
@@ -467,12 +467,13 @@ class MusicAssistantClient extends SimpleEventEmitter {
     }
   }
 
-  emitState() {
+  emitState(source = "event") {
     // Combine into the format the UI expects (or a simplified one)
     // For now, we emit the raw-ish objects but structured for easy UI consumption
     const state = {
       players: Object.values(this.players),
-      queues: Object.values(this.queues)
+      queues: Object.values(this.queues),
+      isRefresh: source === "refresh"
     };
     this.emit("stateChanged", state);
   }
