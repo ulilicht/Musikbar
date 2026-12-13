@@ -56,6 +56,8 @@
       "src-tauri/tauri.conf.json",
       "src-tauri/Cargo.toml"
     ],
-    "execute": "cargo update --manifest-path src-tauri/Cargo.toml --workspace --offline && git add src-tauri/Cargo.lock"
+    "all": true,
+    "noGitCheck": false,
+    "execute": "cargo update --manifest-path src-tauri/Cargo.toml --workspace --offline"
   }
 }

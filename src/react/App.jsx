@@ -41,8 +41,9 @@ class App extends React.Component {
         }
         
         // Listen for config updates
-        api.onSettingsUpdated(() => {
-            this.loadConfig(false, true);
+        api.onSettingsUpdated((event) => {
+            const shouldReloadToken = !this.state.config?.musicAssistantToken || Boolean(event?.payload?.tokenUpdated);
+            this.loadConfig(false, true, shouldReloadToken);
         }).then(unlisten => {
             if (this.isUnmounted) {
                 unlisten();
@@ -114,17 +115,20 @@ class App extends React.Component {
         this.loadConfig(true, true);
     }
 
-    async loadConfig(forceReconnect = false, forceReloadStore = false) {
+    async loadConfig(forceReconnect = false, forceReloadStore = false, includeToken = true) {
         if (this.state.view === 'settings' || window.location.hash === '#settings') {
             return;
         }
 
         let settings;
         try {
-            settings = await api.getSettings(forceReloadStore);
+            settings = await api.getSettings(forceReloadStore, includeToken);
         } catch (err) {
             console.error('Failed to load settings:', err);
             return;
+        }
+        if (!includeToken) {
+            settings.musicAssistantToken = this.state.config?.musicAssistantToken;
         }
         const oldConfig = this.state.config;
         const credentialsChanged = !oldConfig || 
@@ -145,7 +149,14 @@ class App extends React.Component {
             const shouldForce = forceReconnect || credentialsChanged || this.state.view === 'error';
             this.initializeClient(settings.musicAssistantUrl, settings.musicAssistantToken, shouldForce);
         } else {
-            this.setState({ view: 'setup_required' });
+            if (this.musicAssistant) {
+                this.musicAssistant.disconnect();
+                if (typeof this.musicAssistant.removeAllListeners === 'function') {
+                    this.musicAssistant.removeAllListeners();
+                }
+                this.musicAssistant = null;
+            }
+            this.setState({ view: 'setup_required', isReady: false });
         }
     }
     

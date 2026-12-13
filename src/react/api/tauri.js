@@ -66,7 +66,7 @@ async function loadTokenWithMigration(store) {
 }
 
 export const api = {
-    getSettings: async (forceReload = false) => {
+    getSettings: async (forceReload = false, includeToken = true) => {
         const store = await getStore();
         if (forceReload) {
             try {
@@ -77,7 +77,7 @@ export const api = {
         }
         // Replicate logic: read from store, return defaults if missing
         const musicAssistantUrl = await store.get('musicAssistantUrl');
-        const musicAssistantToken = await loadTokenWithMigration(store);
+        const musicAssistantToken = includeToken ? await loadTokenWithMigration(store) : undefined;
         const favouritesSource = (await store.get('favouritesSource')) || 'recents';
         const shownShortcuts = (await store.get('shownShortcuts')) || { ma: true, spotify: true, apple: false };
         const autostart = await isEnabled();
