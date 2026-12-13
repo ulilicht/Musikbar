@@ -27,7 +27,13 @@ Musikbar allows you to control your Music Assistant players directly from your M
 
 ### Unsigned App
 
-The app is not code-signed, as I don't own an Apple Developer Certificate. On first launch, the app needs to be launched from Mac system settings / security.
+The app is not code-signed, as I don't own an Apple Developer Certificate. On first launch, the app needs to be launched from Mac system settings / security. Because the app is ad-hoc signed, macOS may also prompt once after an update to allow access to your Music Assistant token stored in the macOS Keychain.
+
+You can verify that a downloaded `.dmg` was built directly from this repository via GitHub Build Provenance:
+
+```bash
+gh attestation verify Musikbar_<version>_aarch64.dmg --repo ulilicht/Musikbar
+```
 
 ## Development
 
@@ -50,7 +56,7 @@ To get started, read about the concepts in
 
 ```bash
 # Install dependencies
-npm install
+npm ci
 
 # Start the app in development mode (Tauri + Vite)
 npm start

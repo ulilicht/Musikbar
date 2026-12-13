@@ -18,7 +18,7 @@ class App extends React.Component {
         this.boundHandleHashChange = this.handleHashChange.bind(this);
         this.currentSelectedZoneUdn = '';
         this.state = {
-            view: 'loading', // 'loading' | 'main' | 'settings' | 'setup_required' | 'error'
+            view: window.location.hash === '#settings' ? 'settings' : 'loading', // 'loading' | 'main' | 'settings' | 'setup_required' | 'error'
             isReady: false,
             config: null,
             selectedZoneUdn: '',
@@ -35,6 +35,10 @@ class App extends React.Component {
 
         // Listen for route changes (hash)
         window.addEventListener('hashchange', this.boundHandleHashChange);
+
+        if (window.location.hash === '#settings') {
+            return;
+        }
         
         // Listen for config updates
         api.onSettingsUpdated(() => {
@@ -111,7 +115,17 @@ class App extends React.Component {
     }
 
     async loadConfig(forceReconnect = false, forceReloadStore = false) {
-        const settings = await api.getSettings(forceReloadStore);
+        if (this.state.view === 'settings' || window.location.hash === '#settings') {
+            return;
+        }
+
+        let settings;
+        try {
+            settings = await api.getSettings(forceReloadStore);
+        } catch (err) {
+            console.error('Failed to load settings:', err);
+            return;
+        }
         const oldConfig = this.state.config;
         const credentialsChanged = !oldConfig || 
             oldConfig.musicAssistantUrl !== settings.musicAssistantUrl || 
@@ -847,9 +861,7 @@ class App extends React.Component {
         });
 
         // Persist setting to store without restarting connection
-        const currentSettings = await api.getSettings();
         await api.saveSettings({
-            ...currentSettings,
             favouritesSource: source
         });
     }
