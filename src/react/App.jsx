@@ -13,6 +13,9 @@ class App extends React.Component {
         this.musicAssistant = null; // Will init after config load
         this.didAutoSelectZoneOnFirstLaunch = false;
         this.unlistenSettings = null;
+        this.unlistenPopoverOpened = null;
+        this.isUnmounted = false;
+        this.boundHandleHashChange = this.handleHashChange.bind(this);
         this.currentSelectedZoneUdn = '';
         this.state = {
             view: 'loading', // 'loading' | 'main' | 'settings' | 'setup_required' | 'error'
@@ -28,14 +31,31 @@ class App extends React.Component {
     }
 
     componentDidMount() {
+        this.isUnmounted = false;
+
         // Listen for route changes (hash)
-        window.addEventListener('hashchange', this.handleHashChange.bind(this));
+        window.addEventListener('hashchange', this.boundHandleHashChange);
         
         // Listen for config updates
         api.onSettingsUpdated(() => {
             this.loadConfig(false, true);
         }).then(unlisten => {
-            this.unlistenSettings = unlisten;
+            if (this.isUnmounted) {
+                unlisten();
+            } else {
+                this.unlistenSettings = unlisten;
+            }
+        });
+
+        // Verify connection liveness and refresh state whenever the menubar popover opens
+        api.onPopoverOpened(() => {
+            this.handlePopoverOpened();
+        }).then(unlisten => {
+            if (this.isUnmounted) {
+                unlisten();
+            } else {
+                this.unlistenPopoverOpened = unlisten;
+            }
         });
 
         // Initial load
@@ -44,11 +64,32 @@ class App extends React.Component {
     }
     
     componentWillUnmount() {
-         window.removeEventListener('hashchange', this.handleHashChange.bind(this));
+         this.isUnmounted = true;
+         window.removeEventListener('hashchange', this.boundHandleHashChange);
          if (this.unlistenSettings) this.unlistenSettings();
+         if (this.unlistenPopoverOpened) this.unlistenPopoverOpened();
          if (this.musicAssistant) {
              this.musicAssistant.disconnect();
          }
+    }
+
+    async handlePopoverOpened() {
+        if (this.state.view === 'settings' || this.state.view === 'setup_required') {
+            return;
+        }
+        if (!this.musicAssistant || this.musicAssistant.authFailed) {
+            return;
+        }
+
+        const wasInError = this.state.view === 'error';
+        if (wasInError) {
+            this.setState({ view: 'loading', error: null });
+        }
+
+        const result = await this.musicAssistant.verifyConnectionAndRefresh();
+        if (!this.isUnmounted && wasInError && result?.ok) {
+            this.setState({ view: 'main', isReady: true, error: null });
+        }
     }
 
     handleHashChange() {

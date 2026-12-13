@@ -42,6 +42,8 @@ class SimpleEventEmitter {
   }
 }
 
+const RECONNECT_DELAYS_MS = [250, 4000, 15000];
+
 class MusicAssistantClient extends SimpleEventEmitter {
   constructor(url, token) {
     super();
@@ -52,10 +54,12 @@ class MusicAssistantClient extends SimpleEventEmitter {
     this.queues = {};
     this.serverInfo = null;
     this.isConnected = false;
+    this.isAuthenticated = false;
     this.shouldReconnect = true;
     this.reconnectTimer = null;
-    this.sleepCheckTimer = null;
-    this.lastHeartbeat = Date.now();
+    this.connectStartedAt = 0;
+    this.verifyPromise = null;
+    this.consecutiveReconnectFailures = 0;
     this.lifecycleListenersAttached = false;
     this.authFailed = false;
     this.connectionId = null;
@@ -69,43 +73,67 @@ class MusicAssistantClient extends SimpleEventEmitter {
 
     this.onOnline = () => {
       console.log("[MusicAssistantClient] Network online event detected. Verifying connection...");
-      this.checkConnectionOrReconnect();
+      this.consecutiveReconnectFailures = 0;
+      this.verifyConnectionAndRefresh();
     };
 
     this.onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        this.checkConnectionOrReconnect();
+        this.verifyConnectionAndRefresh();
       }
     };
 
     window.addEventListener("online", this.onOnline);
     document.addEventListener("visibilitychange", this.onVisibilityChange);
-
-    this.lastHeartbeat = Date.now();
-    if (!this.sleepCheckTimer) {
-      this.sleepCheckTimer = setInterval(() => {
-        const now = Date.now();
-        const elapsed = now - this.lastHeartbeat;
-        this.lastHeartbeat = now;
-        // If elapsed time between 2s ticks exceeds 5s, the computer just woke from sleep!
-        if (elapsed > 5000) {
-          console.log(`[MusicAssistantClient] Wake from sleep detected (${elapsed}ms). Reconnecting if needed...`);
-          this.checkConnectionOrReconnect();
-        }
-      }, 2000);
-    }
   }
 
-  checkConnectionOrReconnect() {
-    if (this.authFailed) return;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      console.log("[MusicAssistantClient] Connection inactive, reconnecting...");
-      if (this.reconnectTimer) {
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
-      }
-      this.connect();
+  verifyConnectionAndRefresh({ timeoutMs = 2000 } = {}) {
+    if (this.authFailed) {
+      return Promise.resolve({ ok: false, reason: "auth_failed" });
     }
+    if (this.verifyPromise) {
+      return this.verifyPromise;
+    }
+
+    this.verifyPromise = (async () => {
+      const elapsedSinceConnect = Date.now() - this.connectStartedAt;
+
+      if (this.ws && this.ws.readyState === WebSocket.CONNECTING && elapsedSinceConnect < 3000) {
+        return { ok: false, reason: "connecting" };
+      }
+
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.isAuthenticated && elapsedSinceConnect < 3000) {
+        return { ok: false, reason: "authenticating" };
+      }
+
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isConnected || !this.isAuthenticated) {
+        console.log("[MusicAssistantClient] Connection inactive on open, reconnecting...");
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.emit("systemReady", false);
+        this.connect();
+        return { ok: false, reason: "reconnecting" };
+      }
+
+      try {
+        await this.refreshState(timeoutMs);
+        return { ok: true };
+      } catch (err) {
+        if (this.authFailed) {
+          return { ok: false, reason: "auth_failed" };
+        }
+        console.warn("[MusicAssistantClient] Liveness check failed, reconnecting...", err?.message || err);
+        this.emit("systemReady", false);
+        this.connect();
+        return { ok: false, reason: "reconnecting" };
+      }
+    })().finally(() => {
+      this.verifyPromise = null;
+    });
+
+    return this.verifyPromise;
   }
 
   disconnect() {
@@ -113,10 +141,6 @@ class MusicAssistantClient extends SimpleEventEmitter {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
-    }
-    if (this.sleepCheckTimer) {
-      clearInterval(this.sleepCheckTimer);
-      this.sleepCheckTimer = null;
     }
     if (this.lifecycleListenersAttached) {
       window.removeEventListener("online", this.onOnline);
@@ -136,9 +160,11 @@ class MusicAssistantClient extends SimpleEventEmitter {
       this.ws = null;
     }
     this.isConnected = false;
+    this.isAuthenticated = false;
+    this.verifyPromise = null;
     for (const [id, req] of this.pendingRequests.entries()) {
       if (req.timeoutId) clearTimeout(req.timeoutId);
-      req.reject(new Error("Client disconnected"));
+      req.reject(new Error("WebSocket disconnected"));
     }
     this.pendingRequests.clear();
   }
@@ -162,6 +188,15 @@ class MusicAssistantClient extends SimpleEventEmitter {
       this.ws = null;
     }
 
+    this.isConnected = false;
+    this.isAuthenticated = false;
+    this.connectStartedAt = Date.now();
+    for (const [id, req] of this.pendingRequests.entries()) {
+      if (req.timeoutId) clearTimeout(req.timeoutId);
+      req.reject(new Error("WebSocket reconnecting"));
+    }
+    this.pendingRequests.clear();
+
     this.shouldReconnect = true;
     this.authFailed = false;
     this.setupLifecycleListeners();
@@ -170,26 +205,30 @@ class MusicAssistantClient extends SimpleEventEmitter {
     const cleanUrl = (this.url || "").replace(/\/+$/, "");
     const wsUrl = cleanUrl.replace(/^http/, "ws") + "/ws";
 
+    let ws;
     try {
-      this.ws = new WebSocket(wsUrl);
+      ws = new WebSocket(wsUrl);
+      this.ws = ws;
     } catch (e) {
       console.error("[MusicAssistantClient] Failed to construct WebSocket", e);
       this.ws = null;
       this.isConnected = false;
+      this.isAuthenticated = false;
       this.emit("systemReady", false);
       if (this.shouldReconnect && !this.authFailed) {
         this.emitConnectionError("connection", "Unable to reach the server. Check URL/port.", e?.message || "WebSocket error");
-        this.reconnectTimer = setTimeout(() => this.connect(), 4000);
       }
       return;
     }
 
-    this.ws.onopen = () => {
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.isConnected = true;
       this.authenticate();
     };
 
-    this.ws.onmessage = (event) => {
+    ws.onmessage = (event) => {
+      if (this.ws !== ws) return;
       try {
         const data = JSON.parse(event.data);
         this.handleMessage(data);
@@ -198,8 +237,10 @@ class MusicAssistantClient extends SimpleEventEmitter {
       }
     };
 
-    this.ws.onclose = (event) => {
+    ws.onclose = (event) => {
+      if (this.ws !== ws) return;
       this.isConnected = false;
+      this.isAuthenticated = false;
       this.emit("systemReady", false);
 
       // Immediately reject pending requests so they do not linger and trigger timeout error screens
@@ -210,35 +251,58 @@ class MusicAssistantClient extends SimpleEventEmitter {
       this.pendingRequests.clear();
 
       if (this.shouldReconnect && !this.authFailed) {
-        this.emitConnectionError("connection", "Unable to reach the server. Reconnecting...", event?.reason || "WebSocket closed");
-        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = setTimeout(() => this.connect(), 4000);
+        this.scheduleReconnect(event?.reason || "WebSocket closed");
       }
     };
 
-    this.ws.onerror = (err) => {
+    ws.onerror = (err) => {
+      if (this.ws !== ws) return;
       console.error("MA WebSocket error", err);
       for (const [id, req] of this.pendingRequests.entries()) {
         if (req.timeoutId) clearTimeout(req.timeoutId);
         req.reject(new Error("WebSocket error"));
       }
       this.pendingRequests.clear();
-
-      if (this.shouldReconnect && !this.authFailed) {
-        this.emitConnectionError("connection", "Unable to reach the server. Check URL/port.", err?.message || "WebSocket error");
-      }
     };
+  }
+
+  scheduleReconnect(reason) {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    const attemptIndex = this.consecutiveReconnectFailures;
+    this.consecutiveReconnectFailures += 1;
+
+    if (attemptIndex < RECONNECT_DELAYS_MS.length) {
+      const delayMs = RECONNECT_DELAYS_MS[attemptIndex];
+      if (attemptIndex > 0) {
+        this.emitConnectionError("connection", "Unable to reach the server. Reconnecting...", reason);
+      }
+      this.reconnectTimer = setTimeout(() => this.connect(), delayMs);
+    } else {
+      console.log("[MusicAssistantClient] Max background reconnect attempts reached. Pausing until popover opens or network changes.");
+      this.emitConnectionError(
+        "connection",
+        "Unable to reach the server. Will retry when you reopen Musikbar.",
+        reason
+      );
+    }
   }
 
   authenticate() {
     // Try 'auth' command with token
     this.sendCommand('auth', { token: this.token, client_id: 'musikbar' })
       .then(() => {
+        this.isAuthenticated = true;
+        this.consecutiveReconnectFailures = 0;
         this.emit('systemReady', true);
         this.startListening();
       })
       .catch(err => {
         console.error('Authentication failed', err);
+        this.isAuthenticated = false;
         this.authFailed = true;
         this.shouldReconnect = false;
         this.emitConnectionError("auth", "Authentication failed. Please update your token.", err?.message || "Authentication failed");
@@ -252,47 +316,60 @@ class MusicAssistantClient extends SimpleEventEmitter {
       });
   }
 
+  async refreshState(timeoutMs = 30000) {
+    const [players, queues] = await Promise.all([
+      this.sendCommand('players/all', {}, timeoutMs),
+      this.sendCommand('player_queues/all', {}, timeoutMs)
+    ]);
+
+    if (Array.isArray(players)) {
+      const nextPlayers = {};
+      players.forEach(p => {
+        nextPlayers[p.player_id] = p;
+      });
+      this.players = nextPlayers;
+    }
+
+    if (Array.isArray(queues)) {
+      const nextQueues = {};
+      queues.forEach(q => {
+        nextQueues[q.queue_id] = q;
+      });
+      this.queues = nextQueues;
+    }
+
+    this.emitState();
+    return { players, queues };
+  }
+
   startListening() {
     // Fetch initial players and queues
-    Promise.all([
-        this.sendCommand('players/all'),
-        this.fetchQueues()
-    ]).then(([players, queues]) => {
-        if (Array.isArray(players)) {
-            players.forEach(p => this.players[p.player_id] = p);
+    this.refreshState().catch(err => {
+      console.error('Failed to fetch initial state', err);
+      if (this.isAuthErrorMessage(err?.message)) {
+        this.isAuthenticated = false;
+        this.authFailed = true;
+        this.shouldReconnect = false;
+        this.emitConnectionError("auth", "Authentication failed. Please update your token.", err?.message || "Authentication failed");
+        if (this.ws) {
+          try {
+            this.ws.close();
+          } catch (e) {
+            // ignore
+          }
         }
-        // Queues are handled by fetchQueues implicitly updating this.queues if we change implementation, 
-        // but here we just get the result. 
-        // Actually, let's keep it simple: fetchQueues will populate this.queues if we structure it that way,
-        // or we just assign here.
-        // Let's stick to the current pattern:
-        // But wait, fetchQueues needs to return them for Promise.all
-        this.emitState();
-    }).catch(err => {
-        console.error('Failed to fetch initial state', err);
-        if (this.isAuthErrorMessage(err?.message)) {
-            this.authFailed = true;
-            this.shouldReconnect = false;
-            this.emitConnectionError("auth", "Authentication failed. Please update your token.", err?.message || "Authentication failed");
-            if (this.ws) {
-                try {
-                    this.ws.close();
-                } catch (e) {
-                    // ignore
-                }
-            }
-        }
+      }
     });
   }
 
-  fetchQueues() {
-      return this.sendCommand('player_queues/all')
-          .then(queues => {
-              if (Array.isArray(queues)) {
-                  queues.forEach(q => this.queues[q.queue_id] = q);
-              }
-              return queues;
-          });
+  fetchQueues(timeoutMs = 30000) {
+    return this.sendCommand('player_queues/all', {}, timeoutMs)
+      .then(queues => {
+        if (Array.isArray(queues)) {
+          queues.forEach(q => this.queues[q.queue_id] = q);
+        }
+        return queues;
+      });
   }
 
   handleMessage(data) {
@@ -368,7 +445,7 @@ class MusicAssistantClient extends SimpleEventEmitter {
         ...(eventData || {})
       };
       // Fetch queues again to ensure we have the queue for this new player
-      this.fetchQueues().then(() => this.emitState());
+      this.fetchQueues().then(() => this.emitState()).catch(() => {});
     } else if (event === 'player_updated' && playerId) {
       this.players[playerId] = {
         ...(this.players[playerId] || {}),
@@ -429,7 +506,7 @@ class MusicAssistantClient extends SimpleEventEmitter {
     return "";
   }
 
-  async sendCommand(command, args = {}) {
+  async sendCommand(command, args = {}, timeoutMs = 30000) {
     if (!this.isConnected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('WebSocket not connected');
     }
@@ -447,7 +524,7 @@ class MusicAssistantClient extends SimpleEventEmitter {
           this.pendingRequests.delete(id);
           reject(new Error(`Command ${command} timed out`));
         }
-      }, 30000);
+      }, timeoutMs);
 
       this.pendingRequests.set(id, { resolve, reject, command, timeoutId });
 
