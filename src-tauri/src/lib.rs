@@ -2,7 +2,7 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WebviewWindow, WindowEvent,
+    Emitter, Manager, WebviewWindow, WindowEvent,
 };
 use tauri_plugin_autostart::MacosLauncher;
 #[cfg(target_os = "macos")]
@@ -248,6 +248,7 @@ pub fn run() {
                             } else {
                                 let _ = window.show();
                                 let _ = window.set_focus();
+                                let _ = app.emit_to("main", "popover-opened", ());
                             }
                         }
                     }
