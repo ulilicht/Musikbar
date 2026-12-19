@@ -5,6 +5,14 @@ import ErrorBoundary from "./ErrorBoundary/ErrorBoundary";
 import Settings from './Settings';
 import MusicAssistantClient from './MusicAssistantClient';
 import { api } from './api/tauri';
+import {
+    mapPlayersToZones as mapPlayersToZonesAdapter,
+    extractMetadata as extractMetadataAdapter,
+    isExternalSourceActive,
+    isPlayerPlaying,
+    isPlayerPaused,
+    getPlayerMemberIds
+} from './api/maAdapter.mjs';
 import { resolveAutoSelectedZone } from './utils/zoneSelection.mjs';
 import { Settings as SettingsIcon, RotateCw } from 'react-feather';
 
@@ -260,6 +268,9 @@ class App extends React.Component {
             }
         } else if (selectedZoneObj) {
             this.loadNowPlaying(selectedZoneObj);
+        } else if (availableZones.length === 0 && (this.currentSelectedZoneUdn || this.state.selectedZoneUdn)) {
+            this.currentSelectedZoneUdn = '';
+            this.setState({ selectedZoneUdn: '', nowPlaying: {} });
         }
     }
     
@@ -268,101 +279,7 @@ class App extends React.Component {
             console.error('[App] players is not an array', players);
             return [];
         }
-
-        // Valid player types for music playback in Musikbar
-        // Non-audio entities (e.g. 'light' for Hue entertainment areas, 'visualizer', 'display', 'source', 'protocol') must not appear
-        const AUDIO_PLAYER_TYPES = new Set(['player', 'stereo_pair', 'group']);
-
-        // Collect all child player IDs across all sync groups and group players
-        const syncedChildIds = new Set();
-        players.forEach(pl => {
-            if (pl.synced_to) {
-                syncedChildIds.add(pl.player_id);
-            }
-            if (Array.isArray(pl.group_childs)) {
-                pl.group_childs.forEach(cid => {
-                    if (cid !== pl.player_id) syncedChildIds.add(cid);
-                });
-            }
-            if (Array.isArray(pl.group_members)) {
-                pl.group_members.forEach(mid => {
-                    if (mid !== pl.player_id) syncedChildIds.add(mid);
-                });
-            }
-        });
-
-        // Map MA Player -> UI Zone
-        // UI expects: { name, udn, isZone: ?, isPlaying }
-        // Filter out non-audio players, disabled players, and players hidden by visibility settings
-        return players.filter(p => {
-             // Exclude disabled players
-             if (p.enabled === false) {
-                 return false;
-             }
-
-             // Only audio player types can be controlled as playback zones
-             if (p.type && !AUDIO_PLAYER_TYPES.has(p.type)) {
-                 return false;
-             }
-
-             // Check MA server hide_in_ui flag
-             if (p.hide_in_ui === true) {
-                 return false;
-             }
-
-             // Check granular hide_player_in_ui rules
-             const hiddenFlags = p.hide_player_in_ui || [];
-             if (hiddenFlags.includes('always')) {
-                 return false;
-             }
-             if (!p.available && hiddenFlags.includes('when_unavailable')) {
-                 return false;
-             }
-             if (p.powered === false && hiddenFlags.includes('when_powered_off')) {
-                 return false;
-             }
-
-             // Synced child/follower players in a group should never be shown separately
-             if (p.synced_to || syncedChildIds.has(p.player_id)) {
-                 return false;
-             }
-             
-             return true;
-        }).map(p => {
-            const queue = queues.find(q => q.queue_id === p.player_id);
-            if (!queue) {
-               // console.warn(`[App] No queue found for player ${p.name} (${p.player_id})`);
-            }
-            
-            // Resolve group member names from player IDs (only actual audio players count)
-            let groupMemberNames = [];
-            if (Array.isArray(p.group_childs) && p.group_childs.length > 0) {
-                groupMemberNames = p.group_childs
-                    .map(childId => players.find(pl => pl.player_id === childId))
-                    .filter(childPlayer => {
-                        if (!childPlayer) return false;
-                        if (childPlayer.type && !AUDIO_PLAYER_TYPES.has(childPlayer.type)) return false;
-                        if (childPlayer.hide_in_ui === true) return false;
-                        return true;
-                    })
-                    .map(childPlayer => childPlayer.name);
-            }
-            
-            // Build display name: for groups, show all member names joined with +
-            const displayName = groupMemberNames.length > 0 
-                ? groupMemberNames.join(' + ')
-                : p.name;
-            
-            return {
-                name: displayName,
-                udn: p.player_id,
-                isZone: p.type === 'group' || p.type === 'stereo_pair',
-                isGroup: (p.type === 'group' || p.type === 'stereo_pair') || (groupMemberNames.length > 0),
-                isPlaying: p.state === 'playing' || p.playback_state === 'playing',
-                _raw: p, // Keep raw player
-                _queue: queue // Keep raw queue
-            };
-        }).sort((a, b) => a.name.localeCompare(b.name));
+        return mapPlayersToZonesAdapter(players, queues);
     }
     
     getSelectedZone(zones = this.state.availableZones) {
@@ -424,8 +341,8 @@ class App extends React.Component {
         const sourceCanPlayPause = activeSource ? Boolean(activeSource.can_play_pause) : false;
         const sourceCanNextPrevious = activeSource ? Boolean(activeSource.can_next_previous) : false;
 
-        const isPlaying = player.state === 'playing' || player.playback_state === 'playing';
-        const isPaused = player.state === 'paused' || player.playback_state === 'paused';
+        const isPlaying = isPlayerPlaying(player);
+        const isPaused = isPlayerPaused(player);
         const hasQueueItem = Boolean(queue && (queue.current_item || (queue.items && queue.items > 0)));
 
         const canPlayPause = features.includes('pause') ||
@@ -466,90 +383,7 @@ class App extends React.Component {
     }
     
     extractMetadata(player, queue) {
-        // Check if an external source / plugin source is active (AirPlay, Spotify Connect, etc.)
-        // When an external source is active, the queue contains stale data from the last MA playback,
-        // but player.current_media has the actual current metadata from the source.
-        const isExternalSourceActive = Boolean(
-            (player.active_source && player.active_source !== player.player_id) ||
-            player.current_media?.media_type === 'audio_source' ||
-            player.current_media?.media_type === 'plugin_source' ||
-            (queue && queue.active === false && (player.state === 'playing' || player.playback_state === 'playing'))
-        );
-        
-        // If an external source is active, prefer player.current_media
-        if (isExternalSourceActive && player.current_media) {
-            const media = player.current_media;
-            return {
-                artist: media.artist || '',
-                track: media.title || '',
-                image: this.resolveImageUrl(media.image_url || '')
-            };
-        }
-        
-        // Try Queue Item for regular MA playback
-        if (queue && (queue.active !== false || !isExternalSourceActive) && queue.current_item) {
-            const item = queue.current_item;
-            const mediaItem = item.media_item;
-            const isRadio = mediaItem?.media_type === 'radio' || item.streamdetails?.media_type === 'radio';
-            
-            // Artist resolution: item.artist -> item.artists -> mediaItem.artists -> mediaItem.artist
-            let artist = '';
-            if (item.artist) {
-                artist = typeof item.artist === 'string' ? item.artist : (item.artist.name || '');
-            } else if (Array.isArray(item.artists) && item.artists.length > 0) {
-                artist = item.artists.map(a => typeof a === 'string' ? a : (a.name || '')).filter(Boolean).join(', ');
-            } else if (mediaItem) {
-                if (mediaItem.artist) {
-                    artist = typeof mediaItem.artist === 'string' ? mediaItem.artist : (mediaItem.artist.name || '');
-                } else if (Array.isArray(mediaItem.artists) && mediaItem.artists.length > 0) {
-                    artist = mediaItem.artists.map(a => typeof a === 'string' ? a : (a.name || '')).filter(Boolean).join(', ');
-                }
-            }
-            if (!artist && item.streamdetails?.stream_metadata?.artist) {
-                artist = item.streamdetails.stream_metadata.artist;
-            }
-            if (!artist && player.current_media?.artist) {
-                artist = player.current_media.artist;
-            }
-
-            // Track title resolution: for radio, prefer current ICY stream title over station name
-            let track = '';
-            if (isRadio && item.streamdetails?.stream_metadata?.title) {
-                track = item.streamdetails.stream_metadata.title;
-            } else if (isRadio && player.current_media?.title && player.current_media?.media_type === 'radio') {
-                track = player.current_media.title;
-            } else {
-                track = (mediaItem && mediaItem.name) || item.name || player.current_media?.title || '';
-            }
-
-            // Image resolution
-            let rawImage = '';
-            if (item.image) {
-                rawImage = typeof item.image === 'string' ? item.image : (item.image.path || '');
-            } else if (mediaItem?.metadata?.images?.length > 0) {
-                rawImage = mediaItem.metadata.images[0].path || '';
-            } else if (item.streamdetails?.stream_metadata?.image_url) {
-                rawImage = item.streamdetails.stream_metadata.image_url;
-            } else if (player.current_media?.image_url) {
-                rawImage = player.current_media.image_url;
-            }
-
-            return {
-                artist: artist || '',
-                track: track || '',
-                image: this.resolveImageUrl(rawImage)
-            };
-        }
-        
-        // Fallback to player current_media
-        const media = player.current_media;
-        if (!media) return { artist: '', track: '', image: '' };
-        
-        return {
-            artist: media.artist || '',
-            track: media.title || '',
-            image: this.resolveImageUrl(media.image_url || '')
-        };
+        return extractMetadataAdapter(player, queue, this.resolveImageUrl.bind(this));
     }
 
     loadFavourites() { // Renamed from loadRecentlyPlayed to be more generic, though logic inside needs update
@@ -617,10 +451,7 @@ class App extends React.Component {
         // Fallback to URI for items without stored object
         const media = item._mediaItem || item.uri || item.id;
         
-        this.musicAssistant.sendCommand('player_queues/play_media', { 
-            queue_id: zone.udn, 
-            media: media
-        }).catch(e => {
+        this.musicAssistant.playMedia(zone.udn, media).catch(e => {
             console.error('Failed to play media', e);
         });
     }
@@ -682,21 +513,11 @@ class App extends React.Component {
         const player = targetZone._raw;
         const playerIdsToJoin = [];
 
-        if (Array.isArray(player?.group_childs)) {
-            player.group_childs.forEach(id => {
-                if (id && !playerIdsToJoin.includes(id)) {
-                    playerIdsToJoin.push(id);
-                }
-            });
-        }
-
-        if (Array.isArray(player?.group_members)) {
-            player.group_members.forEach(id => {
-                if (id && !playerIdsToJoin.includes(id)) {
-                    playerIdsToJoin.push(id);
-                }
-            });
-        }
+        getPlayerMemberIds(player).forEach(id => {
+            if (id && !playerIdsToJoin.includes(id)) {
+                playerIdsToJoin.push(id);
+            }
+        });
 
         const allPlayers = Object.values(this.musicAssistant.players || {});
         allPlayers.forEach(p => {
@@ -724,14 +545,9 @@ class App extends React.Component {
         }));
 
         this.musicAssistant.joinPlayer(selectedZone.udn, playerIds).then(() => {
-            return this.musicAssistant.sendCommand('players/all');
-        }).then(freshPlayers => {
-            if (Array.isArray(freshPlayers)) {
-                freshPlayers.forEach(p => {
-                    this.musicAssistant.players[p.player_id] = p;
-                });
-                this.musicAssistant.emitState();
-            }
+            return this.musicAssistant.fetchPlayers();
+        }).then(() => {
+            this.musicAssistant.emitState();
         }).catch(err => {
             console.error('Failed to join zone', err);
             // Revert animation state on error
@@ -756,16 +572,9 @@ class App extends React.Component {
 
         // Find all child players joined to this group/leader
         const children = [];
-        if (Array.isArray(player.group_childs)) {
-            player.group_childs.forEach(id => {
-                if (id !== player.player_id) children.push(id);
-            });
-        }
-        if (Array.isArray(player.group_members)) {
-            player.group_members.forEach(id => {
-                if (id !== player.player_id && !children.includes(id)) children.push(id);
-            });
-        }
+        getPlayerMemberIds(player).forEach(id => {
+            if (id !== player.player_id && !children.includes(id)) children.push(id);
+        });
         const allPlayers = Object.values(this.musicAssistant.players || {});
         allPlayers.forEach(p => {
             if (p.synced_to === player.player_id && !children.includes(p.player_id)) {
@@ -774,14 +583,9 @@ class App extends React.Component {
         });
 
         this.musicAssistant.ungroupPlayer(player.player_id, children).then(() => {
-            return this.musicAssistant.sendCommand('players/all');
-        }).then(freshPlayers => {
-            if (Array.isArray(freshPlayers)) {
-                freshPlayers.forEach(p => {
-                    this.musicAssistant.players[p.player_id] = p;
-                });
-                this.musicAssistant.emitState();
-            }
+            return this.musicAssistant.fetchPlayers();
+        }).then(() => {
+            this.musicAssistant.emitState();
         }).catch(err => {
             console.error('Failed to ungroup zone', err);
         });
@@ -796,12 +600,7 @@ class App extends React.Component {
 
         const selectedPlayer = selectedZone._raw;
         const selectedQueue = selectedZone._queue;
-        const selectedIsExternal = Boolean(
-            (selectedPlayer?.active_source && selectedPlayer.active_source !== selectedPlayer.player_id) ||
-            selectedPlayer?.current_media?.media_type === 'audio_source' ||
-            selectedPlayer?.current_media?.media_type === 'plugin_source' ||
-            (selectedQueue && selectedQueue.active === false && (selectedPlayer?.state === 'playing' || selectedPlayer?.playback_state === 'playing'))
-        );
+        const selectedIsExternal = isExternalSourceActive(selectedPlayer, selectedQueue);
         const selectedHasQueue = Boolean(
             selectedQueue &&
             selectedQueue.active !== false &&
@@ -834,21 +633,10 @@ class App extends React.Component {
             await this.musicAssistant.transferQueue(selectedZone.udn, targetUdn, true);
 
             // Fetch fresh players and queues to guarantee up-to-date state
-            const [freshPlayers, freshQueues] = await Promise.all([
-                this.musicAssistant.sendCommand('players/all'),
+            await Promise.all([
+                this.musicAssistant.fetchPlayers(),
                 this.musicAssistant.fetchQueues()
             ]);
-
-            if (Array.isArray(freshPlayers)) {
-                freshPlayers.forEach(p => {
-                    this.musicAssistant.players[p.player_id] = p;
-                });
-            }
-            if (Array.isArray(freshQueues)) {
-                freshQueues.forEach(q => {
-                    this.musicAssistant.queues[q.queue_id] = q;
-                });
-            }
 
             const updatedZones = this.mapPlayersToZones(
                 Object.values(this.musicAssistant.players),
@@ -868,20 +656,10 @@ class App extends React.Component {
             setTimeout(async () => {
                 if ((this.currentSelectedZoneUdn || this.state.selectedZoneUdn) === targetUdn) {
                     try {
-                        const [laterPlayers, laterQueues] = await Promise.all([
-                            this.musicAssistant.sendCommand('players/all'),
+                        await Promise.all([
+                            this.musicAssistant.fetchPlayers(),
                             this.musicAssistant.fetchQueues()
                         ]);
-                        if (Array.isArray(laterPlayers)) {
-                            laterPlayers.forEach(p => {
-                                this.musicAssistant.players[p.player_id] = p;
-                            });
-                        }
-                        if (Array.isArray(laterQueues)) {
-                            laterQueues.forEach(q => {
-                                this.musicAssistant.queues[q.queue_id] = q;
-                            });
-                        }
                         this.musicAssistant.emitState();
                     } catch (e) {
                         // ignore

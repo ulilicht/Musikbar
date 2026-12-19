@@ -1,7 +1,7 @@
 {
   "name": "musikbar",
   "productName": "Musikbar",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "description": "A Mac Menubar app to control Music Assistant.",
   "author": "Ulrich Lichtenegger",
   "private": true,
@@ -34,7 +34,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "make": "tauri build",
-    "test": "node --test src/react/utils/*.test.mjs",
+    "test": "node --test \"src/react/**/*.test.mjs\"",
+    "api:check": "node scripts/check-ma-contract.mjs",
     "docs:update": "node scripts/update-ma-docs.mjs",
     "context:lint": "node scripts/okf-lint.mjs"
   },

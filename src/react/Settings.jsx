@@ -151,8 +151,20 @@ const Settings = () => {
         client.on('systemReady', () => {
             if (!finished) {
                 clearTimeout(timeoutId);
+                const info = client.serverInfo;
+                const compat = client.schemaCompatibility;
                 cleanup();
-                setTestState({ testing: false, result: { success: true, message: 'Connection successful' } });
+                let message = 'Connection successful';
+                if (info?.server_version) {
+                    const schemaSuffix = typeof info.schema_version === 'number'
+                        ? `, schema ${info.schema_version}`
+                        : '';
+                    const compatSuffix = compat && (compat.status === 'newer' || compat.status === 'older')
+                        ? ' — untested schema'
+                        : '';
+                    message = `Connected (MA v${info.server_version}${schemaSuffix}${compatSuffix})`;
+                }
+                setTestState({ testing: false, result: { success: true, message } });
             }
         });
 
