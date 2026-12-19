@@ -10,7 +10,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.12.4",
+    "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-shell": "^2.6.0",
     "@tauri-apps/plugin-store": "^2.5.1",
