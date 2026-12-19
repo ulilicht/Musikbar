@@ -21,9 +21,10 @@ macOS menubar app to control Music Assistant.
   - Regular MA playback: `queue.current_item` from the corresponding Queue object is the reliable source.
   - External / Audio Sources (e.g. Spotify Connect, AirPlay): When active (`player.active_source !== player.player_id` or `media_type === 'audio_source'`), the player's queue is inactive (`queue.active === false`) with stale data. In that case, `player.current_media` contains the real-time metadata (title, artist, album, image_url).
 - **Player Filtering**:
-  - Only audio player types (`player`, `stereo_pair`, `group`) represent playable zones in Musikbar.
-  - Music Assistant also exposes non-audio devices (e.g. `light` for Hue entertainment zones, `visualizer`, `display`, `source`, `protocol`). These must be filtered out (`p.type && !['player', 'stereo_pair', 'group'].includes(p.type)`).
-  - Also respect player visibility flags: exclude when `p.enabled === false`, `p.hide_in_ui === true`, or `p.hide_player_in_ui` includes `'always'`.
+  - Only audio player types (`player`, `multi_channel`, `stereo_pair`, `group`) represent playable zones in Musikbar (centralized in `src/react/api/maContract.mjs` & `src/react/api/maAdapter.mjs`).
+  - Music Assistant also exposes non-audio devices (e.g. `light` for Hue entertainment zones, `visualizer`, `display`, `source`, `protocol`, `controller`). These must be filtered out.
+  - Exclude players when `p.enabled === false`, `p.available === false`, `p.hide_in_ui === true`, or (legacy MA ≤ 2.10) `p.hide_player_in_ui` matches.
+  - Call `players/all` with `{ return_unavailable: false, return_disabled: false }` via `MusicAssistantClient.fetchPlayers()`.
 - **Full API Reference**: See `context/ma-api-docs/music-assistant-api.md` (generated via `npm run docs:update`).
 
 ## Development & Maintenance
@@ -32,5 +33,7 @@ macOS menubar app to control Music Assistant.
 - `npm run start`: Run Tauri in development mode (`tauri dev`).
 - `npm run build`: Build web assets with Vite.
 - `npm run make`: Build the full Tauri menubar application bundle.
-- `npm run docs:update`: Fetch latest API schema and regenerate `context/ma-api-docs/music-assistant-api.md` from the live Music Assistant server.
+- `npm test`: Run unit tests (`src/react/**/*.test.mjs`).
+- `npm run api:check`: Validate Musikbar's API contract (`src/react/api/maContract.mjs`) against the live Music Assistant server (`/info`, `/api-docs/commands.json`, `/api-docs/openapi.json`). Run after every Music Assistant server update.
+- `npm run docs:update`: Fetch latest API commands & OpenAPI model schemas and regenerate `context/ma-api-docs/music-assistant-api.md` from the live Music Assistant server.
 - `npm run context:lint`: Validate documentation in `context/` against OKF v0.2.

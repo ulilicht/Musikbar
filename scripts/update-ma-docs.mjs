@@ -3,37 +3,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadEnv, createMaFetcher } from './ma-env.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const contextDir = path.resolve(rootDir, 'context');
 
-// Simple .env parser without external dependencies
-function loadEnv() {
-  const envFiles = [path.resolve(rootDir, '.env.local'), path.resolve(rootDir, '.env')];
-  const env = { ...process.env };
-
-  for (const file of envFiles) {
-    if (fs.existsSync(file)) {
-      const content = fs.readFileSync(file, 'utf8');
-      for (const line of content.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        const eqIdx = trimmed.indexOf('=');
-        if (eqIdx !== -1) {
-          const key = trimmed.slice(0, eqIdx).trim();
-          const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
-          if (!env[key]) env[key] = val;
-        }
-      }
-      break;
-    }
-  }
-  return env;
-}
-
-const env = loadEnv();
+const env = loadEnv(rootDir);
 const primaryUrl = env.MUSIC_ASSISTANT_URL;
 const localUrl = env.MUSIC_ASSISTANT_LOCAL_URL;
 const token = env.MUSIC_ASSISTANT_TOKEN || '';
@@ -44,28 +21,7 @@ if (!primaryUrl) {
   process.exit(1);
 }
 
-async function fetchWithFallback(subpath, options = {}) {
-  const urlsToTry = [
-    `${primaryUrl.replace(/\/$/, '')}${subpath}`
-  ];
-  if (localUrl) {
-    urlsToTry.push(`${localUrl.replace(/\/$/, '')}${subpath}`);
-  }
-
-  let lastError = null;
-  for (const url of urlsToTry) {
-    try {
-      const res = await fetch(url, options);
-      if (res.ok) {
-        return { res, url };
-      }
-      lastError = new Error(`HTTP ${res.status} from ${url}`);
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError;
-}
+const fetchWithFallback = createMaFetcher({ primaryUrl, localUrl });
 
 async function main() {
   console.log(`Connecting to Music Assistant...`);
@@ -82,16 +38,26 @@ async function main() {
     console.warn(`Could not reach /info: ${err.message}. Proceeding anyway.`);
   }
 
-  // 2. Fetch Commands JSON
+  // 2. Fetch Commands JSON and OpenAPI Schema
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   let commands = [];
   try {
-    const headers = token ? { Authorization: `Bearer ${token}` } : {};
     const { res: cmdRes, url: cmdUrl } = await fetchWithFallback('/api-docs/commands.json', { headers });
     commands = await cmdRes.json();
     console.log(`Fetched ${commands.length} commands from ${cmdUrl}`);
   } catch (err) {
     console.error(`Failed to fetch /api-docs/commands.json: ${err.message}`);
     process.exit(1);
+  }
+
+  let openapi = null;
+  try {
+    const { res: oaRes, url: oaUrl } = await fetchWithFallback('/api-docs/openapi.json', { headers });
+    openapi = await oaRes.json();
+    const schemaCount = Object.keys(openapi?.components?.schemas || {}).length;
+    console.log(`Fetched OpenAPI spec (${schemaCount} schemas) from ${oaUrl}`);
+  } catch (err) {
+    console.warn(`Could not fetch /api-docs/openapi.json: ${err.message}. Model schemas will be omitted.`);
   }
 
   // 3. Filter and structure commands
@@ -115,6 +81,9 @@ async function main() {
 
   const generatedDate = new Date().toISOString().split('T')[0];
   const versionStr = serverInfo.server_version ? `v${serverInfo.server_version}` : 'latest';
+  const schemaVersionStr = typeof serverInfo.schema_version === 'number'
+    ? ` (schema v${serverInfo.schema_version})`
+    : '';
 
   let markdown = `---
 type: API Reference
@@ -122,12 +91,14 @@ title: Music Assistant API Reference (${versionStr})
 description: Reference documentation for Music Assistant WebSocket and HTTP API commands, data types, and playback logic.
 tags: [music-assistant, api, websocket, schema]
 status: stable
+server_version: "${serverInfo.server_version || 'unknown'}"
+schema_version: ${typeof serverInfo.schema_version === 'number' ? serverInfo.schema_version : 'null'}
 generated:
   by: process:update-ma-docs.mjs
   at: "${generatedDate}"
 ---
 
-# Music Assistant API Reference (${versionStr})
+# Music Assistant API Reference (${versionStr}${schemaVersionStr})
 
 > Auto-generated on ${generatedDate} by \`scripts/update-ma-docs.mjs\` from live Music Assistant instance.
 > To re-fetch latest schema: run \`npm run docs:update\`.
@@ -158,8 +129,9 @@ generated:
 3. **Queue Playback**:
    - Always use \`player_queues/play_media\` (with \`queue_id\` and \`media\`), NOT \`players/cmd/play_media\`.
 4. **Player Filtering**:
-   - Only audio player types (\`player\`, \`stereo_pair\`, \`group\`) are shown. Non-audio device types like \`light\` (e.g. Philips Hue entertainment zones), \`visualizer\`, \`display\`, \`source\`, \`protocol\` are filtered out.
-   - Players with \`enabled === false\`, \`hide_in_ui === true\`, or \`hide_player_in_ui\` containing \`always\` are hidden.
+   - Only audio player types (\`player\`, \`multi_channel\`, \`stereo_pair\`, \`group\`) are shown. Non-audio device types like \`light\` (e.g. Philips Hue entertainment zones), \`visualizer\`, \`display\`, \`source\`, \`protocol\`, \`controller\` are filtered out.
+   - Players with \`enabled === false\`, \`available === false\`, or \`hide_in_ui === true\` are hidden (plus legacy \`hide_player_in_ui\` fallback for MA <= 2.10).
+   - Server-side \`players/all\` is called with \`{ return_unavailable: false, return_disabled: false }\`.
 
 ---
 
@@ -186,10 +158,56 @@ generated:
     markdown += `\n`;
   }
 
+  // Add core data models and enums from OpenAPI
+  const schemas = openapi?.components?.schemas || {};
+  const coreModels = ['Player', 'PlayerQueue', 'QueueItem', 'PlayerMedia'];
+  const coreEnums = ['PlayerType', 'PlaybackState', 'MediaType'];
+
+  if (Object.keys(schemas).length > 0) {
+    markdown += `---\n\n## 4. Core Data Models & Enums (OpenAPI)\n\n`;
+
+    for (const enumName of coreEnums) {
+      const schema = schemas[enumName];
+      if (schema?.enum) {
+        markdown += `- **\`${enumName}\`**: ${schema.enum.map(v => `\`${v}\``).join(', ')}\n`;
+      }
+    }
+    markdown += `\n`;
+
+    const formatPropType = (prop) => {
+      if (!prop) return 'any';
+      if (prop.$ref) return prop.$ref.split('/').pop();
+      if (prop.type === 'array') {
+        return `Array<${formatPropType(prop.items)}>`;
+      }
+      if (Array.isArray(prop.anyOf)) {
+        return prop.anyOf.map(formatPropType).join(' \\| ');
+      }
+      const base = prop.type || 'any';
+      return prop.nullable ? `${base} \\| null` : base;
+    };
+
+    for (const modelName of coreModels) {
+      const schema = schemas[modelName];
+      if (!schema?.properties) continue;
+      const requiredSet = new Set(schema.required || []);
+      markdown += `### \`${modelName}\`\n\n`;
+      markdown += `| Field | Type | Required | Default |\n`;
+      markdown += `| :--- | :--- | :--- | :--- |\n`;
+      for (const [field, prop] of Object.entries(schema.properties)) {
+        const typeStr = formatPropType(prop);
+        const reqStr = requiredSet.has(field) ? 'yes' : 'no';
+        const defStr = prop.default !== undefined ? `\`${JSON.stringify(prop.default)}\`` : '—';
+        markdown += `| \`${field}\` | \`${typeStr}\` | ${reqStr} | ${defStr} |\n`;
+      }
+      markdown += `\n`;
+    }
+  }
+
   // Add all commands catalog list grouped by category
   markdown += `---
 
-## 4. Full Command Catalog (${commands.length} Commands)
+## 5. Full Command Catalog (${commands.length} Commands)
 
 <details>
 <summary>Click to view all available commands on MA ${versionStr}</summary>

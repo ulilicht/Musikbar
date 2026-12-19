@@ -1,3 +1,5 @@
+import { checkSchemaCompatibility } from './api/maContract.mjs';
+
 class SimpleEventEmitter {
   constructor() {
     this.listeners = new Map();
@@ -53,6 +55,7 @@ class MusicAssistantClient extends SimpleEventEmitter {
     this.players = {};
     this.queues = {};
     this.serverInfo = null;
+    this.schemaCompatibility = null;
     this.isConnected = false;
     this.isAuthenticated = false;
     this.shouldReconnect = true;
@@ -316,27 +319,25 @@ class MusicAssistantClient extends SimpleEventEmitter {
       });
   }
 
+  fetchPlayers(timeoutMs = 30000) {
+    return this.sendCommand('players/all', { return_unavailable: false, return_disabled: false }, timeoutMs)
+      .then(players => {
+        if (Array.isArray(players)) {
+          const nextPlayers = {};
+          players.forEach(p => {
+            nextPlayers[p.player_id] = p;
+          });
+          this.players = nextPlayers;
+        }
+        return players;
+      });
+  }
+
   async refreshState(timeoutMs = 30000) {
     const [players, queues] = await Promise.all([
-      this.sendCommand('players/all', {}, timeoutMs),
-      this.sendCommand('player_queues/all', {}, timeoutMs)
+      this.fetchPlayers(timeoutMs),
+      this.fetchQueues(timeoutMs)
     ]);
-
-    if (Array.isArray(players)) {
-      const nextPlayers = {};
-      players.forEach(p => {
-        nextPlayers[p.player_id] = p;
-      });
-      this.players = nextPlayers;
-    }
-
-    if (Array.isArray(queues)) {
-      const nextQueues = {};
-      queues.forEach(q => {
-        nextQueues[q.queue_id] = q;
-      });
-      this.queues = nextQueues;
-    }
 
     this.emitState("refresh");
     return { players, queues };
@@ -366,7 +367,11 @@ class MusicAssistantClient extends SimpleEventEmitter {
     return this.sendCommand('player_queues/all', {}, timeoutMs)
       .then(queues => {
         if (Array.isArray(queues)) {
-          queues.forEach(q => this.queues[q.queue_id] = q);
+          const nextQueues = {};
+          queues.forEach(q => {
+            nextQueues[q.queue_id] = q;
+          });
+          this.queues = nextQueues;
         }
         return queues;
       });
@@ -375,7 +380,11 @@ class MusicAssistantClient extends SimpleEventEmitter {
   handleMessage(data) {
     if (data.server_id && data.server_version) {
       this.serverInfo = data;
+      this.schemaCompatibility = checkSchemaCompatibility(data);
       console.log(`[MusicAssistantClient] Connected to MA server ${data.server_version} (schema ${data.schema_version})`);
+      if (this.schemaCompatibility.status === 'newer' || this.schemaCompatibility.status === 'older') {
+        console.warn(`[MusicAssistantClient] ${this.schemaCompatibility.message}`);
+      }
       return;
     }
 
@@ -575,7 +584,14 @@ class MusicAssistantClient extends SimpleEventEmitter {
   setMute(playerId, muted) {
     return this.sendCommand("players/cmd/volume_mute", {
       player_id: playerId,
-      is_muted: muted,
+      muted: muted,
+    });
+  }
+
+  playMedia(queueId, media) {
+    return this.sendCommand("player_queues/play_media", {
+      queue_id: queueId,
+      media: media,
     });
   }
 
